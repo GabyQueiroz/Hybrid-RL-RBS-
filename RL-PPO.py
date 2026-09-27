@@ -18,6 +18,14 @@ torch.set_num_threads(1)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 SEED = 42
+STATE_DIM = 22
+MAX_SEASONAL_IRRIGATION_MM = 600.0
+H_MIN = 40.0
+H_MAX = 70.0
+RANGE_BONUS = 0.30
+K_C_BY_STAGE = (0.70, 1.00, 0.95, 0.95)
+SOIL_FC_MEAN = float(np.mean([0.434, 0.439, 0.480, 0.500]))
+SOIL_KSAT_MEAN = float(np.mean([47.2, 14.3, 9.1, 8.0]))
 def set_seeds(seed: int = SEED):
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -163,12 +171,16 @@ class AquaCropRealEnv:
     def __init__(self,
                  climate_data,
                  is_path=True,
-                 max_irrigation=600.0,
+                 max_irrigation=MAX_SEASONAL_IRRIGATION_MM,
                  culture_name='custom',
                  cost_per_mm=0.003,
-                 stress_w=0.8,
-                 deep_perc_w=0.05,
-                 rain_w=0.02,
+                 fit_w=0.0018,
+                 band_w=0.06,
+                 dry_w=1.10,
+                 wet_w=0.15,
+                 h_min=H_MIN,
+                 h_max=H_MAX,
+                 range_bonus=RANGE_BONUS,
                  custom_soil=None,
                  custom_crop=None,
                  init_wc=None):
@@ -197,14 +209,25 @@ class AquaCropRealEnv:
             self.custom_soil, self.crop, self.fc = custom_soil, custom_crop, init_wc
         self.max_irrigation = float(max_irrigation)
         self.action_space = [0.0, 25.0]
-        self.observation_space_shape = 18
+        self.observation_space_shape = STATE_DIM
         self.cost_per_mm = float(cost_per_mm)
-        self.stress_w = float(stress_w)
-        self.deep_perc_w = float(deep_perc_w)
-        self.rain_w = float(rain_w)
+        self.fit_w = float(fit_w)
+        self.band_w = float(band_w)
+        self.dry_w = float(dry_w)
+        self.wet_w = float(wet_w)
+        self.h_min = float(h_min)
+        self.h_max = float(h_max)
+        self.range_bonus = float(range_bonus)
         self.current_day = 0
         self.irrigation_schedule = []
-        self.last_metrics = {'Tr': 0.0, 'TrPot': 1e-6, 'ratio': 1.0, 'CC': 0.0, 'Dp': 0.0}
+        self.last_metrics = {
+            'Tr': 0.0,
+            'TrPot': 1e-6,
+            'ratio': 1.0,
+            'CC': 0.0,
+            'Dp': 0.0,
+            'soil_moisture_percent': self.h_max,
+        }
 
     def _span_until(self, day_idx):
         if self.total_days == 0:
@@ -243,57 +266,92 @@ class AquaCropRealEnv:
     def reset(self):
         self.current_day = 0
         self.irrigation_schedule = []
-        self.last_metrics = {'Tr': 0.0, 'TrPot': 1e-6, 'ratio': 1.0, 'CC': 0.0, 'Dp': 0.0}
+        self.last_metrics = {
+            'Tr': 0.0,
+            'TrPot': 1e-6,
+            'ratio': 1.0,
+            'CC': 0.0,
+            'Dp': 0.0,
+            'soil_moisture_percent': self.h_max,
+        }
         return self._get_state()
+
+    def _stage_index(self):
+        f = min(max(self.current_day / max(self.total_days - 1, 1), 0.0), 1.0)
+        if f < 0.15:
+            return 0
+        if f < 0.5:
+            return 1
+        if f < 0.85:
+            return 2
+        return 3
+
+    def _crop_coefficient(self):
+        return K_C_BY_STAGE[self._stage_index()]
 
     def _get_state(self):
         if self.current_day >= self.total_days:
             return np.zeros(self.observation_space_shape, dtype=np.float32)
         row = self.df_climate.iloc[self.current_day]
         day = row['Date'].day; month = row['Date'].month
-        start7 = max(0, self.current_day - 7); end = self.current_day + 1
-        means = self.df_climate.iloc[start7:end][['Precipitation','ReferenceET']].mean().values
-        sums  = self.df_climate.iloc[0:end][['Precipitation','ReferenceET']].sum().values
-        if self.current_day > 0:
-            lag1 = self.df_climate.iloc[self.current_day-1][['Precipitation','ReferenceET']].values
-        else:
-            lag1 = np.array([0.0, 0.0])
-        ratio = float(self.last_metrics.get('ratio', 1.0))
-        cc    = float(self.last_metrics.get('CC', 0.0))
-        dp    = float(self.last_metrics.get('Dp', 0.0))
+        end = self.current_day + 1
+        start3 = max(0, end - 3)
+        start7 = max(0, end - 7)
+        last3 = self.df_climate.iloc[start3:end]
+        last7 = self.df_climate.iloc[start7:end]
+        moisture = float(self.last_metrics.get('soil_moisture_percent', self.h_max))
+        capacity_percent = SOIL_FC_MEAN * 100.0
+        depletion = float(np.clip(1.0 - (moisture / max(capacity_percent, 1e-6)), 0.0, 1.0))
         dap = float(self.current_day)
         irr_cum = float(np.sum(self.irrigation_schedule)) if self.irrigation_schedule else 0.0
         remaining_irr = float(max(0.0, self.max_irrigation - irr_cum))
-        f = min(max(self.current_day / max(self.total_days-1, 1), 0.0), 1.0)
-        if f < 0.15: gs = 0
-        elif f < 0.5: gs = 1
-        elif f < 0.85: gs = 2
-        else: gs = 3
+        gs = self._stage_index()
         gs_1h = np.zeros(4, dtype=np.float32); gs_1h[gs] = 1.0
         obs = np.array([
-            float(day), float(month), ratio, dap, irr_cum,
-            cc, dp, remaining_irr,
-            float(means[0]), float(means[1]), float(sums[0]), float(sums[1]),
-            float(lag1[0]), float(lag1[1]),
+            float(day),
+            float(month),
+            depletion,
+            dap,
+            irr_cum,
+            SOIL_FC_MEAN,
+            SOIL_KSAT_MEAN / 100.0,
+            remaining_irr,
+            float(last3['Precipitation'].mean()),
+            float(row['ReferenceET']),
+            float(row['Precipitation']),
+            float(last3['ReferenceET'].mean()),
+            float(last7['Precipitation'].mean()),
+            float(last7['ReferenceET'].mean()),
             gs_1h[0], gs_1h[1], gs_1h[2], gs_1h[3],
+            float(row['MinTemp']),
+            float(row['MaxTemp']),
+            float(last3['MinTemp'].mean()),
+            float(last3['MaxTemp'].mean()),
         ], dtype=np.float32)
         return obs
 
     def _daily_reward_real(self, action_mm, last_metrics):
-        reward = - self.cost_per_mm * float(action_mm)
-        ratio = float(last_metrics.get('ratio', 1.0))
-        stress = max(0.0, 1.0 - ratio)
-        reward -= self.stress_w * stress
-        if ratio >= 0.9 and float(action_mm) <= 0.01:
-            reward += 0.04
-        P_today = 0.0
+        action_mm = float(action_mm)
+        reward = -self.cost_per_mm * action_mm
+        eto = 0.0
+        precipitation = 0.0
         if self.current_day < self.total_days:
-            P_today = float(self.df_climate.iloc[self.current_day]['Precipitation'])
-        rain_factor = P_today / (P_today + 5.0)
-        reward -= self.rain_w * float(action_mm) * rain_factor
-        dp = float(last_metrics.get('Dp', 0.0))
-        reward -= self.deep_perc_w * (dp / 10.0)
-        return reward
+            row = self.df_climate.iloc[self.current_day]
+            eto = float(row['ReferenceET'])
+            precipitation = float(row['Precipitation'])
+        water_requirement = max(0.0, eto * self._crop_coefficient() - precipitation)
+        reward -= self.fit_w * (action_mm - water_requirement) ** 2
+        moisture = float(last_metrics.get('soil_moisture_percent', self.h_max))
+        if self.h_min <= moisture <= self.h_max:
+            reward += self.range_bonus
+        elif moisture < self.h_min:
+            reward -= self.band_w * ((self.h_min - moisture) / 100.0)
+        else:
+            reward -= self.band_w * ((moisture - self.h_max) / 100.0)
+        depletion = float(np.clip(1.0 - (moisture / max(SOIL_FC_MEAN * 100.0, 1e-6)), 0.0, 1.0))
+        reward -= self.dry_w * max(0.0, depletion - 0.80)
+        reward -= self.wet_w * max(0.0, 0.15 - depletion)
+        return float(reward)
 
     def step(self, action):
         action = float(np.clip(action, self.action_space[0], self.action_space[1]))
@@ -306,6 +364,7 @@ class AquaCropRealEnv:
             outputs = self._run_aquacrop_partial(end_idx_sim, weather_sub, schedule_df)
             wf = outputs.water_flux
             cg = getattr(outputs, 'crop_growth', None)
+            ws = getattr(outputs, 'water_storage', None)
             if wf is not None and len(wf) > row_idx:
                 row_wf = wf.iloc[row_idx]
                 Tr = float(row_wf['Tr']) if 'Tr' in row_wf else 0.0
@@ -317,15 +376,34 @@ class AquaCropRealEnv:
             CC = 0.0
             if cg is not None and len(cg) > row_idx and 'CC' in cg.columns:
                 CC = float(cg.iloc[row_idx]['CC'])
-            self.last_metrics = {'Tr': Tr, 'TrPot': TrPot, 'ratio': ratio, 'CC': CC, 'Dp': Dp}
+            soil_moisture_percent = self.h_max
+            if ws is not None and len(ws) > row_idx:
+                row_ws = ws.iloc[row_idx]
+                th_cols = [c for c in row_ws.index if str(c).startswith('th')]
+                if th_cols:
+                    soil_moisture_percent = float(np.nanmean(row_ws[th_cols].to_numpy(dtype=float)) * 100.0)
+            self.last_metrics = {
+                'Tr': Tr,
+                'TrPot': TrPot,
+                'ratio': ratio,
+                'CC': CC,
+                'Dp': Dp,
+                'soil_moisture_percent': soil_moisture_percent,
+            }
         except Exception:
-            self.last_metrics = {'Tr': 0.0, 'TrPot': 1e-6, 'ratio': 0.8, 'CC': 0.0, 'Dp': 0.0}
+            self.last_metrics = {
+                'Tr': 0.0,
+                'TrPot': 1e-6,
+                'ratio': 0.8,
+                'CC': 0.0,
+                'Dp': 0.0,
+                'soil_moisture_percent': self.h_min,
+            }
         daily_reward = self._daily_reward_real(action, self.last_metrics)
         self.current_day += 1
         done = self.current_day >= self.total_days
         if done:
-            final_reward = self._final_reward_real_fullseason()
-            total_reward = float(daily_reward + final_reward)
+            total_reward = float(daily_reward)
             next_state = np.zeros(self.observation_space_shape, dtype=np.float32)
         else:
             total_reward = float(daily_reward)
@@ -422,14 +500,14 @@ class CriticNetwork(nn.Module):
 class PPO:
     def __init__(self, env,
                  learning_rate=2e-4,
-                 batch_size=32,
+                 batch_size=64,
                  gamma=0.99,
                  gae_lambda=0.95,
                  clip_range=0.15,
                  ent_coef=0.05,
                  vf_coef=0.5,
                  max_grad_norm=0.5,
-                 n_epochs=4,
+                 n_epochs=6,
                  target_kl=0.05,
                  min_kl_epochs=2,
                  min_kl_batches=2,
@@ -800,8 +878,8 @@ def recommend_and_evaluate(new_file_path,
 def main():
     try:
         DATA_PATH = "Dados_DV_ultimos2anos.xlsx"
-        EPISODES = 15000
-        EPISODE_DAYS = 64
+        EPISODES = 8000
+        EPISODE_DAYS = 30
         LOG_EVERY = 100
         SAVE_EVERY = 500
         EVAL_AFTER_TRAIN = True
@@ -813,14 +891,14 @@ def main():
                               custom_soil=soil, custom_crop=crop, init_wc=wc)
         ppo = PPO(env,
                   learning_rate=2e-4,
-                  batch_size=32,
+                  batch_size=64,
                   gamma=0.99,
                   gae_lambda=0.95,
                   clip_range=0.15,
                   ent_coef=0.05,
                   vf_coef=0.5,
                   max_grad_norm=0.5,
-                  n_epochs=4,
+                  n_epochs=6,
                   target_kl=0.05,
                   min_kl_epochs=2,
                   min_kl_batches=2,
