@@ -12,12 +12,24 @@ import matplotlib.pyplot as plt
 
 from aquacrop import AquaCropModel, Soil, Crop, InitialWaterContent, IrrigationManagement
 
+# FIX (revision): compatibility with AquaCrop-OSPy 3.0.x. compute_variables builds an auxiliary
+# fallow crop as Crop(name, planting_date) without parameters, which fails for a 'custom' crop.
+# The fallow structure is only used outside the growing season; a library crop is used for it.
+import aquacrop.initialize.compute_variables as _cv
+_CropCls = _cv.Crop
+def _fallow_compatible_crop(name, planting_date, harvest_date=None, **kw):
+    if name == 'custom' and not kw:
+        name = 'Maize'
+    return _CropCls(name, planting_date, harvest_date, **kw)
+_cv.Crop = _fallow_compatible_crop
+
 warnings.filterwarnings('ignore')
 os.environ['DEVELOPMENT'] = 'True'
 torch.set_num_threads(1)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 SEED = 42
+ROLLOUT_STEPS = 2048  # FIX (revision): transitions collected before each PPO update
 STATE_DIM = 22
 MAX_SEASONAL_IRRIGATION_MM = 600.0
 H_MIN = 40.0
@@ -48,7 +60,7 @@ print(f"[INFO] CWD           : {os.getcwd()}")
 print(f"[INFO] OUTPUT_DIR    : {OUTPUT_DIR}")
 print(f"[INFO] Existe OUTPUT?: {os.path.isdir(OUTPUT_DIR)}")
 
-def make_custom_soil_and_crop():
+def make_custom_soil_and_crop(planting_date='05/01', harvest_date='05/30'):
     custom_soil = Soil('custom', cn=46, rew=7)
     custom_soil.add_layer(thickness=0.1, thWP=0.268, thFC=0.434, thS=0.620, Ksat=47.2, penetrability=100)
     custom_soil.add_layer(thickness=0.1, thWP=0.279, thFC=0.439, thS=0.618, Ksat=14.3, penetrability=100)
@@ -60,8 +72,8 @@ def make_custom_soil_and_crop():
         PlantMethod=0,
         CalendarType=1,
         SwitchGDD=0,
-        planting_date='05/01',
-        harvest_date='05/30',
+        planting_date=planting_date,
+        harvest_date=harvest_date,
         EmergenceCD=8,
         MaxRootingCD=20,
         SenescenceCD=29,
@@ -106,7 +118,8 @@ def make_custom_soil_and_crop():
         HIstartCD=15,
         YldWC=90,
     )
-    initWC = InitialWaterContent(wc_type='Pct', value=[40])
+    # FIX (revision): 40% TAW in all four layers (AquaCrop-OSPy 3.0.x applies a single value to layer 1 only)
+    initWC = InitialWaterContent(wc_type='Pct', method='Layer', depth_layer=[1, 2, 3, 4], value=[40, 40, 40, 40])
     return custom_soil, custom_crop, initWC
 
 def _drop_feb29(df: pd.DataFrame) -> pd.DataFrame:
@@ -167,6 +180,13 @@ class RunningNorm:
         self.M2   = np.array(state['M2'],   dtype=np.float64)
         self.count = float(state['count'])
 
+def _filled_row(df, i):
+    """FIX (revision): index of day i, or of the last day stored if day i was not stored."""
+    if 'dap' not in df.columns:
+        return i
+    filled = np.flatnonzero(df['dap'].to_numpy(dtype=float) > 0)
+    return int(min(i, filled[-1])) if len(filled) else i
+
 class AquaCropRealEnv:
     def __init__(self,
                  climate_data,
@@ -203,10 +223,9 @@ class AquaCropRealEnv:
         self.sim_start = self.dates[0].strftime('%Y/%m/%d')
         self.sim_end_all = self.dates[-1].strftime('%Y/%m/%d')
         print(f"Período de simulação: {self.sim_start} a {self.sim_end_all} | Dias: {self.total_days}")
-        if (custom_soil is None) or (custom_crop is None) or (init_wc is None):
-            self.custom_soil, self.crop, self.fc = make_custom_soil_and_crop()
-        else:
-            self.custom_soil, self.crop, self.fc = custom_soil, custom_crop, init_wc
+        # FIX (revision): the crop is planted on the first day of the climate slice
+        self.custom_soil, self.crop, self.fc = make_custom_soil_and_crop(
+            self.dates[0].strftime('%m/%d'), self.dates[-1].strftime('%m/%d'))
         self.max_irrigation = float(max_irrigation)
         self.action_space = [0.0, 25.0]
         self.observation_space_shape = STATE_DIM
@@ -232,7 +251,8 @@ class AquaCropRealEnv:
     def _span_until(self, day_idx):
         if self.total_days == 0:
             raise RuntimeError("Clima vazio.")
-        end_idx_sim = max(1, day_idx) if day_idx == 0 and self.total_days >= 2 else day_idx
+        # FIX (revision): AquaCrop-OSPy 3.0.x does not store the last simulated day; run one day further
+        end_idx_sim = day_idx + 1
         end_idx_sim = min(end_idx_sim, self.total_days - 1)
         n_rows = end_idx_sim + 1
         weather_sub = self.df_climate.iloc[:n_rows].copy()
@@ -366,7 +386,7 @@ class AquaCropRealEnv:
             cg = getattr(outputs, 'crop_growth', None)
             ws = getattr(outputs, 'water_storage', None)
             if wf is not None and len(wf) > row_idx:
-                row_wf = wf.iloc[row_idx]
+                row_wf = wf.iloc[_filled_row(wf, row_idx)]
                 Tr = float(row_wf['Tr']) if 'Tr' in row_wf else 0.0
                 TrPot = float(row_wf['TrPot']) if 'TrPot' in row_wf else 1e-6
                 Dp = float(row_wf['Dp']) if 'Dp' in row_wf else 0.0
@@ -375,10 +395,10 @@ class AquaCropRealEnv:
                 Tr, TrPot, Dp, ratio = 0.0, 1e-6, 0.0, 0.8
             CC = 0.0
             if cg is not None and len(cg) > row_idx and 'CC' in cg.columns:
-                CC = float(cg.iloc[row_idx]['CC'])
+                CC = float(cg.iloc[_filled_row(cg, row_idx)]['CC'])
             soil_moisture_percent = self.h_max
             if ws is not None and len(ws) > row_idx:
-                row_ws = ws.iloc[row_idx]
+                row_ws = ws.iloc[_filled_row(ws, row_idx)]
                 th_cols = [c for c in row_ws.index if str(c).startswith('th')]
                 if th_cols:
                     soil_moisture_percent = float(np.nanmean(row_ws[th_cols].to_numpy(dtype=float)) * 100.0)
@@ -709,7 +729,8 @@ class PPO:
                 self.store_transition(state_n, action, reward, done, logp, value)
                 ep_reward += reward
                 state = next_state
-            self.update()
+            if len(self.states) >= ROLLOUT_STEPS:
+                self.update()
             rewards_history.append(ep_reward)
             if ep_reward > best_reward:
                 best_reward = ep_reward

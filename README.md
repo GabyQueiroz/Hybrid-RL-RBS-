@@ -46,3 +46,16 @@ pip install aquacrop gym numpy pandas torch matplotlib seaborn rule-engine openp
 
 The PPO training script defaults to 8,000 episodes using 30-day sampled climate windows. During inference, the deterministic actor mean is used as the daily irrigation recommendation. Hybrid operation should pass this daily recommendation to `hybrid_controller.build_hybrid_schedule`, together with the current control-unit configuration and meteorological snapshot.
 
+
+## Revision note (December 2026)
+
+`RL-PPO.py` was updated for the revised manuscript. Each change is marked `FIX (revision)`:
+
+- PPO updates now use 2048 transitions accumulated over several 30-day episodes (`ROLLOUT_STEPS`). Before this change, an episode of 30 steps was smaller than the minibatch of 64, so no update was run.
+- Compatibility with AquaCrop-OSPy 3.0.12:
+  - fallow crop structure;
+  - initial water content in all four soil layers;
+  - planting date equal to the first day of each climate slice;
+  - one extra simulated day so that the last day is stored.
+
+The five training seeds (1–5) reported in the revised manuscript were run with this version (Python 3.10, PyTorch 2.10 CPU, AquaCrop-OSPy 3.0.12).
